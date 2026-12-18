@@ -1,5 +1,3 @@
-"""HTTP API for the Alcovia assistant tool layer."""
-
 import json
 import logging
 from typing import Any
@@ -31,16 +29,15 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Shared error guidance for tool discovery.
 ERROR_GUIDANCE = (
-    " Possible errors: forbidden means the caller lacks permission; "
+    " Possible errors: forbidden means the caller lacks permission (unauthorized "
+    "and nonexistent student IDs both return forbidden); "
     "not_found means the requested record does not exist; "
     "invalid_request means the arguments violate the tool's requirements; "
     "needs_clarification means the data is conflicting or the request "
     "cannot safely be completed."
 )
 
-# The tool registry is the single source of truth for dispatch and discovery.
 TOOL_REGISTRY: dict[str, dict[str, Any]] = {
     "list_students": {
         "function": list_students,
@@ -48,7 +45,7 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
             "List only the students the authenticated caller is allowed to act for. "
             "A teen sees their own record, a parent sees linked children, and a coach "
             "sees assigned students. Optionally filter accessible students by name. "
-            "Use this tool to identify the student_id before requesting student-specific data."
+            "Use this tool to obtain student_id before calling student-specific tools."
         ),
         "parameters": {
             "type": "object",
@@ -64,16 +61,17 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
     "get_roadmap": {
         "function": get_roadmap,
         "description": (
-            "Retrieve the goals and milestones for one student. The caller must be "
-            "the teen, a linked parent, or the student's assigned coach. A student "
-            "without a roadmap returns not_found; do not infer or create missing goals."
+            "Retrieve the goals and milestones for one student. Obtain student_id from "
+            "list_students. The caller must be the teen, a linked parent, or the "
+            "student's assigned coach. A student without a roadmap returns not_found; "
+            "do not infer or create missing goals."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "student_id": {
                     "type": "string",
-                    "description": "The student's ID.",
+                    "description": "The student's ID (from list_students).",
                 }
             },
             "required": ["student_id"],
@@ -83,17 +81,20 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
     "list_sessions": {
         "function": list_sessions,
         "description": (
-            "List a student's sessions. Set status to upcoming or past to filter "
-            "by the fixed application time in meta.json; omit status to return all "
-            "sessions. Upcoming results exclude cancelled sessions. Only the "
-            "family-safe summary is returned; internal notes are never exposed."
+            "List a student's sessions. Obtain student_id from list_students. "
+            "Set status to upcoming or past to filter by the fixed application time "
+            "in meta.json; omit status to return all sessions. Upcoming results exclude "
+            "cancelled sessions. Only the family-safe summary is returned; internal notes "
+            "are never exposed. Records with scheduling anomalies (such as past sessions "
+            "still marked scheduled or sessions inside the winter break) are returned "
+            "with a conflict warning field for human review."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "student_id": {
                     "type": "string",
-                    "description": "The student's ID.",
+                    "description": "The student's ID (from list_students).",
                 },
                 "status": {
                     "type": "string",
@@ -108,15 +109,16 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
     "get_progress": {
         "function": get_progress,
         "description": (
-            "Retrieve progress entries for an authorized student. Optional from and to "
-            "dates use YYYY-MM-DD and are inclusive. Results are ordered earliest first."
+            "Retrieve progress entries for an authorized student. Obtain student_id from "
+            "list_students. Optional from and to dates use YYYY-MM-DD and are inclusive. "
+            "Returned dates are normalized to YYYY-MM-DD and ordered earliest first."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "student_id": {
                     "type": "string",
-                    "description": "The student's ID.",
+                    "description": "The student's ID (from list_students).",
                 },
                 "from": {
                     "type": "string",
@@ -138,8 +140,9 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
         "description": (
             "Search the program FAQs for an answer to the caller's question. "
             "Only audience=all FAQs are visible to teens and parents; coaches may also "
-            "see audience=internal FAQs. Relevant newer entries rank ahead of older "
-            "conflicting entries. If no relevant result is returned, do not invent an answer."
+            "see audience=internal FAQs. Results rank newest-first and deduplicate by "
+            "normalized question, omitting superseded older entries. If no relevant "
+            "result is returned, do not invent an answer."
         ),
         "parameters": {
             "type": "object",
@@ -157,20 +160,21 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
         "function": reschedule_session,
         "description": (
             "Move an eligible scheduled session to a new timezone-aware ISO 8601 datetime. "
-            "The caller must be authorized for the session's student. The session must be "
-            "in the future, at least 12 hours' notice must remain, the new time must be future, "
-            "and there must be no overlapping session for that student or mentor. The current "
-            "implementation follows the newer FAQ F017 assumption: at most 3 reschedules per "
-            "student in the application calendar month. Rescheduling dates during the winter "
-            "break are not allowed. Successful changes are recorded; failed requests do not "
-            "change the session."
+            "Obtain session_id from list_sessions. The caller must be authorized for the "
+            "session's student. The session must be in the future, at least 12 hours' notice "
+            "must remain, the new time must be future, and there must be no overlapping "
+            "session for that student or mentor. Maximum 3 reschedules per student in the "
+            "application calendar month. New target dates during the winter break "
+            "(30 December to 3 January) are rejected; existing sessions scheduled during "
+            "the winter break may be moved to a valid date outside the break. Successful "
+            "changes are logged; failed requests do not change the session."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "session_id": {
                     "type": "string",
-                    "description": "The session to move.",
+                    "description": "The session ID to move (from list_sessions).",
                 },
                 "new_datetime": {
                     "type": "string",
@@ -188,8 +192,9 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
     "escalate_to_coach": {
         "function": escalate_to_coach,
         "description": (
-            "Create an action-log task for the assigned coach about an authorized student's "
-            "issue. This tool does not send a message or notification. Provide a concise reason "
+            "Create a sequential action-log task (T-0001, ...) for the assigned coach "
+            "about an authorized student's issue. Obtain student_id from list_students. "
+            "This tool does not send a message or notification. Provide a concise reason "
             "and a useful summary. The returned task identifies the student's assigned coach."
         ),
         "parameters": {
@@ -197,7 +202,7 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
             "properties": {
                 "student_id": {
                     "type": "string",
-                    "description": "The student's ID.",
+                    "description": "The student's ID (from list_students).",
                 },
                 "reason": {
                     "type": "string",
@@ -215,7 +220,8 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
     "log_feedback": {
         "function": log_feedback,
         "description": (
-            "Record feedback or a complaint for a student the caller is authorized to access. "
+            "Record sequential feedback or a complaint (FB-0001, ...) for a student "
+            "the caller is authorized to access. Obtain student_id from list_students. "
             "This tool only appends an action-log entry; it does not send a message or notification."
         ),
         "parameters": {
@@ -223,7 +229,7 @@ TOOL_REGISTRY: dict[str, dict[str, Any]] = {
             "properties": {
                 "student_id": {
                     "type": "string",
-                    "description": "The student's ID.",
+                    "description": "The student's ID (from list_students).",
                 },
                 "text": {
                     "type": "string",
@@ -248,10 +254,6 @@ def _error_payload(code: str, message: str) -> dict[str, Any]:
 
 
 def _error_response(code: str, message: str) -> JSONResponse:
-    """Return the assignment's structured tool error envelope."""
-    # Tool failures use the contract's error codes.
-    # Keep HTTP 200 for handled tool outcomes so callers
-    # always parse the same tool-response envelope.
     return JSONResponse(
         status_code=200,
         content=_error_payload(code, message),
@@ -260,7 +262,6 @@ def _error_response(code: str, message: str) -> JSONResponse:
 
 @app.get("/tools")
 async def list_tool_descriptions() -> list[dict[str, Any]]:
-    """Describe the tools and their argument JSON Schemas for the model."""
     return [
         {
             "name": name,
@@ -308,7 +309,6 @@ async def list_tool_descriptions() -> list[dict[str, Any]]:
     },
 )
 async def call_tool(tool_name: str, request: Request) -> JSONResponse:
-    """Validate a tool request, enforce tool rules, and wrap its result."""
     definition = TOOL_REGISTRY.get(tool_name)
     if definition is None:
         return _error_response("not_found", f"Unknown tool: {tool_name}.")
@@ -377,7 +377,6 @@ async def call_tool(tool_name: str, request: Request) -> JSONResponse:
 
 @app.post("/reset")
 async def reset_service_data() -> JSONResponse:
-    """Restore the original synthetic dataset and clear the action log."""
     try:
         reset_data()
     except OSError:

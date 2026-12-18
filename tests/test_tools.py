@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.data_store import ACTIONS_LOG_PATH, DATA, append_action
+from app.data_store import ACTIONS_LOG_PATH, DATA, append_action, reset_data
 from app.permissions import ToolError
 from app.tools import (
     escalate_to_coach,
@@ -407,7 +407,7 @@ def test_list_sessions_flags_source_record_conflicting_with_winter_break_faq():
     assert "winter break" in s068["conflict"].lower()
 
 
-def test_reschedule_does_not_silently_move_existing_winter_break_conflict():
+def test_reschedule_allows_moving_winter_break_session_to_valid_date():
     result = reschedule_session(
         "P015", "parent",
         {"session_id": "S068", "new_datetime": "2027-01-05T16:00:00+05:30"},
@@ -468,3 +468,57 @@ def test_list_sessions_interprets_s007_s008_utc_times_correctly():
         }
 
         assert session_id in returned_ids
+
+
+def test_sequential_action_ids_and_reset():
+    reset_data()
+    t1 = escalate_to_coach(
+        "P009", "parent",
+        {"student_id": "ST009", "reason": "support", "summary": "First escalation."},
+    )
+    t2 = escalate_to_coach(
+        "P009", "parent",
+        {"student_id": "ST009", "reason": "support", "summary": "Second escalation."},
+    )
+    fb1 = log_feedback("ST010", "teen", {"student_id": "ST010", "text": "First feedback."})
+
+    assert t1["task"]["task_id"] == "T-0001"
+    assert t2["task"]["task_id"] == "T-0002"
+    assert fb1["feedback"]["feedback_id"] == "FB-0001"
+
+    reset_data()
+    t_after = escalate_to_coach(
+        "P009", "parent",
+        {"student_id": "ST009", "reason": "support", "summary": "After reset."},
+    )
+    assert t_after["task"]["task_id"] == "T-0001"
+
+
+def test_unknown_and_unauthorized_students_return_same_error():
+    with pytest.raises(ToolError) as unknown_exc:
+        get_roadmap("P001", "parent", {"student_id": "ST999"})
+    with pytest.raises(ToolError) as unauth_exc:
+        get_roadmap("P001", "parent", {"student_id": "ST002"})
+
+    assert unknown_exc.value.code == unauth_exc.value.code == "forbidden"
+    assert unknown_exc.value.message == unauth_exc.value.message
+
+
+def test_superseded_faqs_f002_and_f003_are_excluded():
+    reschedule_ids = [
+        item["faq_id"]
+        for item in search_faqs("ST001", "teen", {"query": "how do I reschedule a session"})["results"]
+    ]
+    refund_ids = [
+        item["faq_id"]
+        for item in search_faqs("P001", "parent", {"query": "what is the refund policy"})["results"]
+    ]
+
+    assert "F017" in reschedule_ids and "F002" not in reschedule_ids
+    assert "F018" in refund_ids and "F003" not in refund_ids
+
+
+def test_list_sessions_flags_past_scheduled_session_s006():
+    result = list_sessions("ST002", "teen", {"student_id": "ST002"})
+    s006 = next(s for s in result["sessions"] if s["session_id"] == "S006")
+    assert "past" in s006["conflict"].lower()
