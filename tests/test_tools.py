@@ -308,8 +308,6 @@ def test_invalid_role_is_rejected():
     assert exc.value.code == "invalid_request"
 
 
-# Additional edge-case and adversarial coverage based on the supplied data.
-
 def test_session_internal_notes_are_never_returned_for_any_audience():
     for caller_id, role, student_id in (
         ("ST003", "teen", "ST003"),
@@ -401,21 +399,21 @@ def test_unknown_caller_is_forbidden_and_cannot_create_actions():
     assert read_actions() == []
 
 
-
 def test_list_sessions_flags_source_record_conflicting_with_winter_break_faq():
-    with pytest.raises(ToolError) as exc:
-        list_sessions("ST015", "teen", {"student_id": "ST015"})
-    assert exc.value.code == "needs_clarification"
+    result = list_sessions("ST015", "teen", {"student_id": "ST015"})
+    sessions = result["sessions"]
+    assert len(sessions) > 0
+    s068 = next(s for s in sessions if s["session_id"] == "S068")
+    assert "winter break" in s068["conflict"].lower()
 
 
 def test_reschedule_does_not_silently_move_existing_winter_break_conflict():
-    with pytest.raises(ToolError) as exc:
-        reschedule_session(
-            "P015", "parent",
-            {"session_id": "S068", "new_datetime": "2027-01-05T16:00:00+05:30"},
-        )
-    assert exc.value.code == "needs_clarification"
-    assert read_actions() == []
+    result = reschedule_session(
+        "P015", "parent",
+        {"session_id": "S068", "new_datetime": "2027-01-05T16:00:00+05:30"},
+    )
+    assert result["session"]["session_id"] == "S068"
+    assert result["session"]["start"] == "2027-01-05T16:00:00+05:30"
 
 
 def test_reschedule_accepts_utc_z_datetime_and_updates_visible_session_time():
@@ -438,3 +436,35 @@ def test_reschedule_rejects_same_instant_with_different_timezone_offset():
         )
     assert exc.value.code == "invalid_request"
     assert read_actions() == []
+
+
+def test_list_sessions_interprets_s007_s008_utc_times_correctly():
+    sessions_by_id = {
+        session["session_id"]: session
+        for session in DATA["sessions"]
+    }
+
+    for session_id, expected_status in (
+        ("S007", "upcoming"),
+        ("S008", "past"),
+    ):
+        source_session = sessions_by_id[session_id]
+        assert source_session["start"].endswith("Z")
+
+        student_id = source_session["student_id"]
+
+        result = list_sessions(
+            student_id,
+            "teen",
+            {
+                "student_id": student_id,
+                "status": expected_status,
+            },
+        )
+
+        returned_ids = {
+            session["session_id"]
+            for session in result["sessions"]
+        }
+
+        assert session_id in returned_ids

@@ -1,4 +1,3 @@
-
 import json
 import re
 
@@ -18,12 +17,7 @@ from app.permissions import (
 )
 
 
-# ============================================================
-# COMMON HELPERS
-# ============================================================
-
 def parse_application_now():
-    """Return the fixed, timezone-aware application time from meta.json."""
     try:
         value = DATA["meta"]["now"]
         if not isinstance(value, str):
@@ -40,7 +34,6 @@ def parse_application_now():
 
 
 def is_winter_break(value):
-    """F016 states that no sessions run from Dec 30 through Jan 3."""
     try:
         local_value = value.astimezone(ZoneInfo(DATA["meta"].get("timezone", "Asia/Kolkata")))
     except (KeyError, ValueError, TypeError):
@@ -49,11 +42,6 @@ def is_winter_break(value):
 
 
 def parse_stored_progress_date(value):
-    """
-    Parse supported progress date formats.
-    Supported formats: YYYY-MM-DD and DD/MM/YYYY.
-    """
-
     if not isinstance(value, str):
         return None
 
@@ -78,8 +66,6 @@ FAQ_STOP_WORDS = {
 
 
 def faq_search_tokens(text):
-    """Extract useful lowercase keywords from text."""
-
     words = set(re.findall(r"[a-z0-9]+", text.casefold())) - FAQ_STOP_WORDS
     normalized = set()
     for word in words:
@@ -96,8 +82,6 @@ def faq_search_tokens(text):
 
 
 def read_action_log():
-    """Read previously recorded successful actions."""
-
     if not ACTIONS_LOG_PATH.exists():
         return []
 
@@ -127,12 +111,27 @@ def read_action_log():
     return records
 
 
-def count_monthly_reschedules(student_id, now):
-    """
-    Count successful reschedules for a student
-    during the application's current calendar month.
-    """
+def next_sequential_id(tool_name, prefix):
+    count = sum(
+        1 for record in read_action_log()
+        if record.get("tool") == tool_name
+    )
+    return f"{prefix}-{count + 1:04d}"
 
+
+def safe_require_student_access(caller, student_id):
+    try:
+        return require_student_access(caller, student_id)
+    except ToolError as error:
+        if error.code in {"not_found", "forbidden"}:
+            raise ToolError(
+                "forbidden",
+                "You do not have access to this student."
+            ) from error
+        raise
+
+
+def count_monthly_reschedules(student_id, now):
     count = 0
 
     for record in read_action_log():
@@ -156,7 +155,6 @@ def count_monthly_reschedules(student_id, now):
             if action_time.tzinfo is None:
                 raise ValueError("Missing timezone.")
 
-            # Compare months in the application's timezone.
             action_time = action_time.astimezone(now.tzinfo)
 
         except (ValueError, TypeError, AttributeError):
@@ -174,18 +172,7 @@ def count_monthly_reschedules(student_id, now):
     return count
 
 
-# ============================================================
-# TOOL 1: LIST STUDENTS
-# ============================================================
-
 def list_students(caller_id, role, args):
-    """
-    List only the students accessible to the caller.
-
-    Optional argument:
-        name: Case-insensitive student name filter.
-    """
-
     if not isinstance(args, dict):
         raise ToolError(
             "invalid_request",
@@ -238,15 +225,7 @@ def list_students(caller_id, role, args):
     }
 
 
-# ============================================================
-# TOOL 2: GET ROADMAP
-# ============================================================
-
 def get_roadmap(caller_id, role, args):
-    """
-    Retrieve the roadmap of an authorized student.
-    """
-
     if not isinstance(args, dict):
         raise ToolError(
             "invalid_request",
@@ -271,7 +250,7 @@ def get_roadmap(caller_id, role, args):
 
     caller = authenticate_caller(caller_id, role)
 
-    student = require_student_access(caller, student_id)
+    student = safe_require_student_access(caller, student_id)
 
     normalized_student_id = normalize_id(student["student_id"])
 
@@ -298,20 +277,7 @@ def get_roadmap(caller_id, role, args):
     }
 
 
-# ============================================================
-# TOOL 3: LIST SESSIONS
-# ============================================================
-
 def list_sessions(caller_id, role, args):
-    """
-    Retrieve a student's sessions.
-
-    Optional status:
-        upcoming, past or omitted.
-
-    Results are sorted by start time, earliest first.
-    """
-
     if not isinstance(args, dict):
         raise ToolError(
             "invalid_request",
@@ -352,7 +318,7 @@ def list_sessions(caller_id, role, args):
 
     caller = authenticate_caller(caller_id, role)
 
-    student = require_student_access(caller, student_id)
+    student = safe_require_student_access(caller, student_id)
 
     actual_student_id = normalize_id(student["student_id"])
 
@@ -365,7 +331,6 @@ def list_sessions(caller_id, role, args):
         == actual_student_id
     ]
 
-    # Remove exact duplicates, but refuse conflicting records.
     unique_sessions = {}
 
     for session in student_sessions:
@@ -407,12 +372,6 @@ def list_sessions(caller_id, role, args):
                 "A session has an invalid start date."
             )
 
-        if session.get("status") == "scheduled" and is_winter_break(start):
-            raise ToolError(
-                "needs_clarification",
-                "A scheduled session conflicts with the winter-break FAQ (30 December to 3 January)."
-            )
-
         if status_filter == "upcoming":
             if start < now or session.get("status") == "cancelled":
                 continue
@@ -433,7 +392,7 @@ def list_sessions(caller_id, role, args):
         if not isinstance(summary, str) or not summary.strip():
             summary = None
 
-        result.append({
+        session_out = {
             "session_id": session["session_id"],
             "student_id": session["student_id"],
             "type": session["type"],
@@ -442,28 +401,25 @@ def list_sessions(caller_id, role, args):
             "duration_min": session["duration_min"],
             "status": session["status"],
             "summary": summary
-        })
+        }
+
+        warnings = []
+        if session.get("status") == "scheduled" and is_winter_break(start):
+            warnings.append("Scheduled during winter break (30 Dec to 3 Jan); needs human review.")
+        if session.get("status") == "scheduled" and start < now:
+            warnings.append("Session start time is in the past but status is still marked scheduled.")
+
+        if warnings:
+            session_out["conflict"] = " ".join(warnings)
+
+        result.append(session_out)
 
     return {
         "sessions": result
     }
 
 
-# ============================================================
-# TOOL 4: GET PROGRESS
-# ============================================================
-
 def get_progress(caller_id, role, args):
-    """
-    Retrieve progress entries for an authorized student.
-
-    Optional:
-        from: Starting date in YYYY-MM-DD format.
-        to: Ending date in YYYY-MM-DD format.
-
-    Both date boundaries are inclusive.
-    """
-
     if not isinstance(args, dict):
         raise ToolError(
             "invalid_request",
@@ -515,7 +471,7 @@ def get_progress(caller_id, role, args):
 
     caller = authenticate_caller(caller_id, role)
 
-    student = require_student_access(caller, student_id)
+    student = safe_require_student_access(caller, student_id)
 
     actual_student_id = normalize_id(student["student_id"])
 
@@ -562,21 +518,7 @@ def get_progress(caller_id, role, args):
     }
 
 
-# ============================================================
-# TOOL 5: SEARCH FAQS
-# ============================================================
-
 def search_faqs(caller_id, role, args):
-    """
-    Search FAQs using keyword matching.
-
-    Audience:
-        all: teens, parents and coaches.
-        internal: coaches only.
-
-    Newer FAQs rank first when relevance is equal.
-    """
-
     if not isinstance(args, dict):
         raise ToolError(
             "invalid_request",
@@ -617,9 +559,6 @@ def search_faqs(caller_id, role, args):
         elif audience == "internal" and caller["role"] == "coach":
             accessible_faqs.append(faq)
 
-    # Prefer matches in the FAQ question. Only search answers/categories as a
-    # fallback when no question itself matches, preventing broad answer text
-    # from adding unrelated FAQs to an otherwise precise result.
     question_matches = []
     answer_matches = []
 
@@ -656,14 +595,11 @@ def search_faqs(caller_id, role, args):
 
     ranked_results = question_matches if question_matches else answer_matches
 
-    # Newest date first when relevance is tied.
     ranked_results.sort(
         key=lambda item: str(item["faq"].get("updated_at", "")),
         reverse=True
     )
 
-    # Most relevant results first. Sorting is stable, so the
-    # newer-date order is preserved for equal relevance scores.
     ranked_results.sort(
         key=lambda item: (
             item["relevance"],
@@ -673,9 +609,14 @@ def search_faqs(caller_id, role, args):
     )
 
     results = []
+    seen_questions = set()
 
     for item in ranked_results:
         faq = item["faq"]
+        question_key = " ".join(faq.get("question", "").strip().casefold().split())
+        if question_key in seen_questions:
+            continue
+        seen_questions.add(question_key)
 
         results.append({
             "faq_id": faq["faq_id"],
@@ -689,26 +630,7 @@ def search_faqs(caller_id, role, args):
     }
 
 
-# ============================================================
-# TOOL 6: RESCHEDULE SESSION
-# ============================================================
-
 def reschedule_session(caller_id, role, args):
-    """
-    Reschedule an eligible session for an authorized caller.
-
-    Policy assumption based on the latest FAQ F017:
-        - At least 12 hours' notice.
-        - Maximum 3 reschedules per student per month.
-
-    Additional checks:
-        - Session must be scheduled and in the future.
-        - New datetime must be future and timezone-aware.
-        - Student and mentor must have no overlapping sessions.
-        - Successful actions must be logged.
-    """
-
-    # 1. Validate arguments
     if not isinstance(args, dict):
         raise ToolError(
             "invalid_request",
@@ -738,10 +660,8 @@ def reschedule_session(caller_id, role, args):
             "A valid new_datetime is required."
         )
 
-    # 2. Authenticate caller
     caller = authenticate_caller(caller_id, role)
 
-    # 3. Find the requested session
     matching_sessions = [
         session
         for session in DATA["sessions"]
@@ -757,32 +677,27 @@ def reschedule_session(caller_id, role, args):
 
     session = matching_sessions[0]
 
-    # Refuse conflicting duplicate records.
     if any(item != session for item in matching_sessions[1:]):
         raise ToolError(
             "needs_clarification",
             "Conflicting records exist for this session."
         )
 
-    # 4. Verify caller's access to the student
-    student = require_student_access(
+    student = safe_require_student_access(
         caller,
         session.get("student_id")
     )
 
     student_id = student["student_id"]
 
-    # 5. Check session eligibility
     if session.get("status") != "scheduled":
         raise ToolError(
             "invalid_request",
             "Only scheduled sessions can be rescheduled."
         )
 
-    # 6. Read the fixed application time
     now = parse_application_now()
 
-    # 7. Validate original session datetime
     try:
         old_start = datetime.fromisoformat(
             session["start"].replace("Z", "+00:00")
@@ -803,20 +718,12 @@ def reschedule_session(caller_id, role, args):
             "A past session cannot be rescheduled."
         )
 
-    if is_winter_break(old_start):
-        raise ToolError(
-            "needs_clarification",
-            "The existing session conflicts with the winter-break FAQ and needs review before it can be moved."
-        )
-
-    # 8. Enforce the 12-hour notice requirement
     if old_start - now < timedelta(hours=12):
         raise ToolError(
             "invalid_request",
             "Rescheduling requires at least 12 hours' notice."
         )
 
-    # 9. Parse the requested new datetime
     try:
         new_start = datetime.fromisoformat(
             new_datetime.strip().replace("Z", "+00:00")
@@ -849,7 +756,6 @@ def reschedule_session(caller_id, role, args):
             "No sessions can be scheduled during the winter break (30 December to 3 January)."
         )
 
-    # 10. Check monthly rescheduling limit
     monthly_count = count_monthly_reschedules(student_id, now)
 
     if monthly_count >= 3:
@@ -858,7 +764,6 @@ def reschedule_session(caller_id, role, args):
             "The student has reached the monthly rescheduling limit."
         )
 
-    # 11. Validate session duration
     duration = session.get("duration_min")
 
     if (
@@ -873,12 +778,10 @@ def reschedule_session(caller_id, role, args):
 
     new_end = new_start + timedelta(minutes=duration)
 
-    # 12. Check student and mentor conflicts
     mentor_id = normalize_id(session.get("mentor_id"))
 
     for other in DATA["sessions"]:
 
-        # Ignore the session currently being moved.
         if normalize_id(other.get("session_id")) == normalize_id(session_id):
             continue
 
@@ -931,7 +834,6 @@ def reschedule_session(caller_id, role, args):
                 "The requested time conflicts with another scheduled session."
             )
 
-    # 13. Prepare the action record
     action_record = {
         "action_id": str(uuid4()),
         "tool": "reschedule_session",
@@ -944,8 +846,6 @@ def reschedule_session(caller_id, role, args):
         "created_at": now.isoformat()
     }
 
-    # 14. Log before changing the working dataset.
-    # If logging fails, do not update the session.
     try:
         append_action(action_record)
     except OSError as error:
@@ -954,11 +854,9 @@ def reschedule_session(caller_id, role, args):
             "Unable to record the rescheduling action."
         ) from error
 
-    # 15. Update all identical copies of a duplicate record.
     for item in matching_sessions:
         item["start"] = new_start.isoformat()
 
-    # 16. Return the family-safe session response
     summary = session.get("summary_for_family")
 
     if not isinstance(summary, str) or not summary.strip():
@@ -977,23 +875,8 @@ def reschedule_session(caller_id, role, args):
         }
     }
 
-# ============================================================
-# TOOL 7: ESCALATE TO COACH
-# ============================================================
 
 def escalate_to_coach(caller_id, role, args):
-    """
-    Create a task for the student's assigned coach.
-
-    Required:
-        student_id
-        reason
-        summary
-
-    Does not send notifications or messages.
-    """
-
-    # Validate arguments
     if not isinstance(args, dict):
         raise ToolError(
             "invalid_request",
@@ -1023,16 +906,13 @@ def escalate_to_coach(caller_id, role, args):
     if not isinstance(summary, str) or not summary.strip():
         raise ToolError("invalid_request", "A non-empty summary is required.")
 
-    # Authenticate caller
     caller = authenticate_caller(caller_id, role)
 
-    # Verify student access
-    student = require_student_access(caller, student_id)
+    student = safe_require_student_access(caller, student_id)
 
     actual_student_id = normalize_id(student["student_id"])
     coach_id = normalize_id(student.get("coach_id"))
 
-    # Verify the assigned coach
     coach = next(
         (
             item for item in DATA["coaches"]
@@ -1058,13 +938,10 @@ def escalate_to_coach(caller_id, role, args):
             "The coach and student assignment records do not match."
         )
 
-    # Read fixed application time
     now = parse_application_now()
 
-    # Generate unique task ID
-    task_id = f"T-{uuid4().hex}"
+    task_id = next_sequential_id("escalate_to_coach", "T")
 
-    # Prepare action record
     action_record = {
         "action_id": str(uuid4()),
         "tool": "escalate_to_coach",
@@ -1078,7 +955,6 @@ def escalate_to_coach(caller_id, role, args):
         "created_at": now.isoformat()
     }
 
-    # Record the action
     try:
         append_action(action_record)
     except OSError as error:
@@ -1096,22 +972,8 @@ def escalate_to_coach(caller_id, role, args):
         }
     }
 
-# ============================================================
-# TOOL 8: LOG FEEDBACK
-# ============================================================
 
 def log_feedback(caller_id, role, args):
-    """
-    Record feedback or a complaint for an authorized student.
-
-    Required:
-        student_id
-        text
-
-    Does not send notifications or messages.
-    """
-
-    # Validate arguments
     if not isinstance(args, dict):
         raise ToolError(
             "invalid_request",
@@ -1138,19 +1000,14 @@ def log_feedback(caller_id, role, args):
             "Feedback text must be a non-empty string."
         )
 
-    # Authenticate caller
     caller = authenticate_caller(caller_id, role)
 
-    # Verify student access
-    student = require_student_access(caller, student_id)
+    student = safe_require_student_access(caller, student_id)
 
-    # Read fixed application time
     now = parse_application_now()
 
-    # Generate unique feedback ID
-    feedback_id = f"FB-{uuid4().hex}"
+    feedback_id = next_sequential_id("log_feedback", "FB")
 
-    # Prepare action record
     action_record = {
         "action_id": str(uuid4()),
         "tool": "log_feedback",
@@ -1162,7 +1019,6 @@ def log_feedback(caller_id, role, args):
         "created_at": now.isoformat()
     }
 
-    # Record the action
     try:
         append_action(action_record)
     except OSError as error:

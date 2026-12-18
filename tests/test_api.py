@@ -75,7 +75,7 @@ def test_tool_error_uses_required_error_envelope():
         "ok": False,
         "error": {
             "code": "forbidden",
-            "message": "You are not allowed to access this student.",
+            "message": "You do not have access to this student.",
         },
     }
 
