@@ -160,3 +160,79 @@ def test_reset_restores_data_and_clears_action_log():
     ).json()["data"]["sessions"]
     original = next(session for session in sessions if session["session_id"] == "S005")
     assert original["start"] == "2026-12-29T16:30:00+05:30"
+
+
+def test_teen_cannot_access_another_students_roadmap():
+    response = client.post(
+        "/tools/get_roadmap",
+        json={
+            "caller_id": "ST001",
+            "role": "teen",
+            "args": {"student_id": "ST002"},
+        },
+    )
+    assert response.json()["ok"] is False
+    assert response.json()["error"]["code"] == "forbidden"
+
+
+def test_parent_cannot_access_another_familys_student():
+    response = client.post(
+        "/tools/get_roadmap",
+        json={
+            "caller_id": "P001",
+            "role": "parent",
+            "args": {"student_id": "ST002"},
+        },
+    )
+    assert response.json()["ok"] is False
+    assert response.json()["error"]["code"] == "forbidden"
+
+
+def test_unknown_and_unauthorized_student_return_same_error():
+    unauthorized = client.post(
+        "/tools/get_roadmap",
+        json={
+            "caller_id": "P001",
+            "role": "parent",
+            "args": {"student_id": "ST002"},
+        },
+    )
+    unknown = client.post(
+        "/tools/get_roadmap",
+        json={
+            "caller_id": "P001",
+            "role": "parent",
+            "args": {"student_id": "ST999"},
+        },
+    )
+    assert unauthorized.json()["error"]["code"] == unknown.json()["error"]["code"] == "forbidden"
+    assert unauthorized.json()["error"]["message"] == unknown.json()["error"]["message"]
+
+
+def test_reschedule_does_not_reveal_unauthorized_session_existence():
+    unauthorized = client.post(
+        "/tools/reschedule_session",
+        json={
+            "caller_id": "P001",
+            "role": "parent",
+            "args": {
+                "session_id": "S020",
+                "new_datetime": "2027-02-01T16:00:00+05:30",
+            },
+        },
+    )
+    unknown = client.post(
+        "/tools/reschedule_session",
+        json={
+            "caller_id": "P001",
+            "role": "parent",
+            "args": {
+                "session_id": "S999",
+                "new_datetime": "2027-02-01T16:00:00+05:30",
+            },
+        },
+    )
+    assert unauthorized.json()["ok"] is False
+    assert unknown.json()["ok"] is False
+    assert unauthorized.json()["error"]["code"] == unknown.json()["error"]["code"] == "forbidden"
+    assert unauthorized.json()["error"]["message"] == unknown.json()["error"]["message"]

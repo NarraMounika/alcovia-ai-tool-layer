@@ -671,8 +671,8 @@ def reschedule_session(caller_id, role, args):
 
     if not matching_sessions:
         raise ToolError(
-            "not_found",
-            "Session not found."
+            "forbidden",
+            "You do not have access to this student."
         )
 
     session = matching_sessions[0]
